@@ -327,26 +327,85 @@ def test_directory_snapshots_leave_credentials_out(rescue, home):
 
 # ---- review regressions --------------------------------------------------------------------------
 
-def test_undo_of_the_live_session_database_brings_deleted_conversations_back(rescue, home):
-    live = sqlite3.connect(home / "state.db", check_same_thread=False)   # Hermes keeps it open
-    live.execute("PRAGMA journal_mode=WAL")
-    live.execute("PRAGMA wal_autocheckpoint=0")                          # the damage stays in the -wal
+@pytest.fixture
+def hermes_db(home):
+    """A real Hermes session store in the temp home, held open the way the running gateway holds it."""
+    hermes_state = pytest.importorskip("hermes_state")
+    for suffix in ("", "-wal", "-shm"):
+        (home / f"state.db{suffix}").unlink(missing_ok=True)
+    db = hermes_state.SessionDB(db_path=home / "state.db")
+    for i in range(12):
+        db.create_session(f"s{i}", "cli")
+        db.append_message(f"s{i}", "user", f"hello {i}")
+        db.append_message(f"s{i}", "assistant", f"hi {i}")
+    yield db
+    db.close()
+
+
+def _raw_delete(home, ids):
+    """What an agent's raw SQL does to the live file (Hermes's API isn't involved)."""
+    con = sqlite3.connect(home / "state.db")
+    marks = ",".join("?" * len(ids))
+    con.execute(f"DELETE FROM messages WHERE session_id IN ({marks})", ids)
+    con.execute(f"DELETE FROM sessions WHERE id IN ({marks})", ids)
+    con.commit()
+    con.close()
+
+
+def test_undo_of_the_live_session_database_brings_deleted_conversations_back(rescue, home, hermes_db):
+    raw = sqlite3.connect(home / "state.db")                 # a saved conversation still owns a live channel
+    raw.execute("UPDATE sessions SET last_activity_at = 1, last_activity_description = 'working' WHERE id = 's3'")
+    raw.commit()
+    raw.close()
     cmd = commands.RescueCommand(rescue)
     cmd("allow 5")
-    assert call_tool(rescue, "terminal", {"command": f"sqlite3 {home}/state.db 'DELETE FROM messages'"}) is None
-    live.execute("DELETE FROM messages")
-    live.execute("DELETE FROM sessions WHERE id <> 's0'")
-    live.execute("INSERT INTO sessions VALUES ('current')")             # what Hermes wrote since
-    live.execute("INSERT INTO session_admissions VALUES ('in-flight')")  # the running gateway's own row
-    live.commit()
-    assert (home / "state.db-wal").exists()
+    assert call_tool(rescue, "terminal", {"command": f"sqlite3 {home}/state.db 'DELETE FROM sessions'"}) is None
+    _raw_delete(home, [f"s{i}" for i in range(1, 12)])
+    hermes_db.create_session("current", "cli")             # what Hermes wrote since
+    hermes_db.append_message("current", "user", "new")
     msg = cmd("undo 1")
-    assert "brought back 236 conversations and 237 messages" in msg
-    fresh = sqlite3.connect(home / "state.db")
-    assert fresh.execute("SELECT count(*) FROM messages").fetchone()[0] == 237
-    assert fresh.execute("SELECT count(*) FROM sessions").fetchone()[0] == 238      # nothing new was lost
-    assert fresh.execute("SELECT id FROM session_admissions").fetchall() == [("in-flight",)]
-    assert live.execute("SELECT count(*) FROM messages").fetchone()[0] == 237
+    assert "brought back 11 conversations and 22 messages through Hermes's own import" in msg, msg
+    assert hermes_db.message_count() == 25 and hermes_db.get_session("current")      # nothing new was lost
+    assert [m["content"] for m in hermes_db.get_messages("s7")] == ["hello 7", "hi 7"]
+    s3 = hermes_db.get_session("s3")                        # Hermes's import resets live runtime fields
+    assert s3["last_activity_at"] is None and s3["last_activity_description"] is None
+
+
+def test_state_db_undo_never_overwrites_a_conversation_hermes_still_has(rescue, home, hermes_db):
+    cmd = commands.RescueCommand(rescue)
+    cmd("allow 5")
+    call_tool(rescue, "terminal", {"command": f"sqlite3 {home}/state.db 'DELETE FROM messages'"})
+    con = sqlite3.connect(home / "state.db")
+    con.execute("DELETE FROM messages WHERE session_id = 's2'")
+    con.commit()
+    con.close()
+    hermes_db.append_message("s2", "user", "newer")         # the conversation went on after the delete
+    msg = cmd("undo 1")
+    assert "couldn't put back" in msg and "1 conversation still here has fewer messages" in msg, msg
+    assert "the full copy from before is kept at" in msg.lower()
+    assert [m["content"] for m in hermes_db.get_messages("s2")] == ["newer"]          # left as it is
+
+
+def test_a_conversation_deleted_with_hermes_own_command_stays_deleted(rescue, home, hermes_db):
+    cmd = commands.RescueCommand(rescue)
+    cmd("allow 5")
+    call_tool(rescue, "terminal", {"command": f"sqlite3 {home}/state.db 'DELETE FROM sessions'"})
+    assert hermes_db.delete_session("s4")                    # the user's own `hermes sessions delete`
+    _raw_delete(home, ["s5"])
+    msg = cmd("undo 1")
+    assert "brought back 1 conversation and 2 messages" in msg and "didn't take back 1 conversation" in msg, msg
+    assert hermes_db.get_session("s5") and hermes_db.get_session("s4") is None
+
+
+def test_state_db_undo_without_hermes_store_changes_nothing(rescue, home, monkeypatch):
+    monkeypatch.setitem(__import__("sys").modules, "hermes_state", None)     # not running inside Hermes
+    cmd = commands.RescueCommand(rescue)
+    cmd("allow 5")
+    call_tool(rescue, "terminal", {"command": f"sqlite3 {home}/state.db 'DELETE FROM messages'"})
+    before = (home / "state.db").read_bytes()
+    msg = cmd("undo 1")
+    assert "couldn't merge" in msg and "to roll back everything, stop Hermes" in msg, msg
+    assert (home / "state.db").read_bytes() == before
 
 
 def test_folder_undo_merges_and_never_moves_keys(rescue, home):
@@ -472,30 +531,6 @@ def test_in_a_chat_app_a_slow_backup_turns_the_note_into_a_heads_up(posting_resc
     r.on_post_api_request(turn_id="t2", session_id="s")
     settle(r)
     assert ctx.edits and "a backup answered after all" in ctx.edits[-1]
-
-
-def test_merge_never_leaves_messages_without_their_conversation(rescue, home):
-    db = sqlite3.connect(home / "state.db")
-    db.execute("CREATE UNIQUE INDEX titles ON sessions(id)")   # stand-in for Hermes's unique title index
-    db.close()
-    cmd = commands.RescueCommand(rescue)
-    cmd("allow 5")
-    call_tool(rescue, "terminal", {"command": f"sqlite3 {home}/state.db 'DELETE FROM messages'"})
-    live = sqlite3.connect(home / "state.db")
-    live.execute("DELETE FROM messages WHERE session_id = 's1'")
-    live.execute("DELETE FROM sessions WHERE id = 's1'")
-    live.commit()
-    snaps = runtime.snapshots
-    folder = Path(rescue.store().snapshots()[0]["folder"])
-    stored = next(folder.rglob("state.db"))
-    s = sqlite3.connect(stored)                                   # the saved copy has an orphan message
-    s.execute("INSERT INTO messages (session_id, content) VALUES ('ghost', 'x')")
-    s.commit()
-    s.close()
-    added = snaps.merge_rows(stored, home / "state.db")
-    assert added["sessions"] == 1 and added["messages"] == 1     # s1 and its one message; not the ghost
-    orphans = live.execute("SELECT count(*) FROM messages WHERE session_id NOT IN (SELECT id FROM sessions)")
-    assert orphans.fetchone()[0] == 0
 
 
 def test_folder_undo_leaves_a_database_added_since_in_place(rescue, home):

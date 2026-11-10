@@ -12,10 +12,12 @@ Three rules keep this safe:
   alone on the way back.
 * SQLite databases are copied with SQLite's backup API, so a copy is consistent while Hermes
   has the database open. Hermes's own session database (``state.db``) is never rolled back
-  wholesale on undo: Hermes is using it right then (the running gateway's bookkeeping lives in
-  it too), so undo puts back the conversations and messages that are missing and leaves every
-  other row as it is. The full copy stays in the snapshot. Other databases are written back
-  through the backup API, so the live file and its journal agree.
+  wholesale on undo, and Rescue never writes its rows itself: Hermes is using it right then (the
+  running gateway's bookkeeping lives in it too), so undo hands the conversations that are
+  missing to Hermes's own ``SessionDB.import_sessions``, which resets live runtime fields
+  (gateway routing, handoff, last activity), and leaves every conversation that is still there
+  as it is. The full copy stays in the snapshot. Other databases are written back through the
+  backup API, so the live file and its journal agree.
 * Undo only writes inside the Hermes folders it was given, from inside the snapshot folder.
 """
 
@@ -272,13 +274,10 @@ def _restore_sqlite(stored: Path, orig: Path) -> None:
         source.close()
 
 
-# Hermes's conversation history, in insert order (messages refer to sessions). Rows are only ever
-# added back: Hermes's triggers keep its search index and display order up to date as they land.
-_HERMES_CONTENT_TABLES = ("sessions", "messages")
-
-
-class _ShapeChanged(Exception):
-    pass
+# Hermes's import limits per call (SessionDB._IMPORT_MAX_SESSIONS / _IMPORT_MAX_TOTAL_MESSAGES).
+# If a batch is still refused, each conversation is retried on its own.
+_IMPORT_BATCH_SESSIONS, _IMPORT_BATCH_MESSAGES = 500, 50_000
+_LIST_PAGE = 500
 
 
 def _whole_home_or_profile(path: Path, roots: Sequence[Path]) -> bool:
@@ -300,47 +299,97 @@ def is_hermes_state_db(path: Path, roots: Sequence[Path]) -> bool:
     return False
 
 
-def merge_rows(stored: Path, orig: Path) -> dict[str, int]:
-    """Add back the conversations and messages in *stored* that *orig* no longer has. Messages
-    only come back with their conversation. Returns counts (``sessions``, ``messages``,
-    ``not_back``: saved conversations still missing, e.g. a newer one took the same title).
-    Raises ``_ShapeChanged`` (nothing written) when a table is missing on either side."""
-    con = sqlite3.connect(_uri(orig), uri=True, timeout=30)
+def merge_sessions(stored: Path, orig: Path) -> dict:
+    """Add back the conversations in the saved *stored* copy that the live *orig* no longer has,
+    through Hermes's public session store: the copy is opened read-only with ``SessionDB``, each
+    missing conversation is exported with ``export_session`` and handed to ``import_sessions`` on
+    the live store, which resets runtime fields (gateway routing, handoff, last activity) and
+    keeps a conversation deleted with Hermes's own command deleted. Conversations still in the
+    live store are never touched. Returns ``sessions`` and ``messages`` (brought back),
+    ``refused`` (Hermes's reasons for missing ones it didn't take) and ``short`` (conversations
+    still there with fewer messages than the copy). Raises when Hermes's store can't be opened."""
+    from hermes_state import SessionDB   # Hermes's documented session store (public for plugins)
+
+    saved_db = SessionDB(db_path=stored, read_only=True)
     try:
-        con.execute("ATTACH DATABASE ? AS snap", (_uri(stored, True),))
-        added: dict[str, int] = {}
+        live_db = SessionDB(db_path=orig)
         try:
-            with con:
-                for table in _HERMES_CONTENT_TABLES:
-                    live = [r[1] for r in con.execute(f'PRAGMA main.table_info("{table}")')]
-                    saved = {r[1] for r in con.execute(f'PRAGMA snap.table_info("{table}")')}
-                    if not live or not saved:
-                        raise _ShapeChanged(table)
-                    cols = ", ".join(f'"{c}"' for c in live if c in saved)
-                    where = ' WHERE "session_id" IN (SELECT "id" FROM main."sessions")' \
-                        if table == "messages" and "session_id" in saved and "session_id" in live else ""
-                    cur = con.execute(f'INSERT OR IGNORE INTO main."{table}" ({cols}) '
-                                      f'SELECT {cols} FROM snap."{table}"{where}')
-                    added[table] = max(cur.rowcount, 0)
-                added["not_back"] = con.execute(
-                    'SELECT count(*) FROM snap."sessions" WHERE "id" NOT IN (SELECT "id" FROM main."sessions")'
-                ).fetchone()[0]
+            missing, short = [], 0
+            for sid in _session_ids(saved_db):
+                if live_db.get_session(sid) is None:
+                    missing.append(sid)
+                elif live_db.message_count(sid) < saved_db.message_count(sid):
+                    short += 1
+            result = {"sessions": 0, "messages": 0, "refused": [], "short": short}
+            batch: list[dict] = []
+            for sid in missing:
+                payload = saved_db.export_session(sid, include_inactive=True)
+                if not payload:
+                    continue
+                size = sum(len(p.get("messages") or []) for p in batch)
+                if batch and (len(batch) >= _IMPORT_BATCH_SESSIONS
+                              or size + len(payload.get("messages") or []) > _IMPORT_BATCH_MESSAGES):
+                    _import(live_db, batch, result)
+                    batch = []
+                batch.append(payload)
+            if batch:
+                _import(live_db, batch, result)
+            return result
         finally:
-            con.execute("DETACH DATABASE snap")
-        return added
+            live_db.close()
     finally:
-        con.close()
+        saved_db.close()
 
 
-def _merge_message(name: str, added: dict[str, int]) -> str:
-    n_s, n_m, left = added.get("sessions", 0), added.get("messages", 0), added.get("not_back", 0)
-    text = (f"{name}: brought back {n_s} conversation{'s' if n_s != 1 else ''} and {n_m} "
-            f"message{'s' if n_m != 1 else ''}; everything else in it is left as Hermes has it now "
-            f"(the full copy from before is kept in the snapshot)")
-    if left:
-        text += (f". {left} conversation{'s' if left != 1 else ''} couldn't come back because a newer one "
-                 f"uses the same title")
-    return text
+def _session_ids(db) -> list[str]:
+    ids: list[str] = []
+    while True:
+        page = db.search_sessions(limit=_LIST_PAGE, offset=len(ids))
+        ids += [str(row["id"]) for row in page]
+        if len(page) < _LIST_PAGE:
+            return ids
+
+
+def _import(live_db, batch: list[dict], result: dict) -> None:
+    outcome = live_db.import_sessions(batch)
+    if not outcome.get("ok") and len(batch) > 1:   # one bad conversation refuses the whole call
+        for payload in batch:
+            _import(live_db, [payload], result)
+        return
+    if not outcome.get("ok"):
+        result["refused"] += [str(e) for e in outcome.get("errors") or ["refused by Hermes"]]
+        return
+    imported = set(outcome.get("imported_ids") or [])
+    result["sessions"] += len(imported)
+    result["messages"] += sum(len(p.get("messages") or []) for p in batch if p.get("id") in imported)
+
+
+def _merge_outcome(name: str, stored: Path, orig: Path) -> tuple[str, str]:
+    """Run :func:`merge_sessions` and describe it: ``("done" | "problem" | "unchanged", text)``."""
+    keep = (f"The full copy from before is kept at {stored}; to roll back everything, stop Hermes and copy "
+            f"it over {orig.name}.")
+    try:
+        r = merge_sessions(stored, orig)
+    except Exception as exc:   # Hermes's store refused to open (missing, newer schema, corrupt …)
+        return "problem", f"{name}: couldn't merge ({type(exc).__name__}: {exc}). {keep}"
+    n_s, n_m, refused, short = r["sessions"], r["messages"], r["refused"], r["short"]
+    if not (n_s or refused or short):
+        return "unchanged", name
+    parts = []
+    if n_s:
+        parts.append(f"brought back {n_s} conversation{'s' if n_s != 1 else ''} and {n_m} "
+                     f"message{'s' if n_m != 1 else ''} through Hermes's own import")
+    if refused:
+        parts.append(f"Hermes didn't take back {len(refused)} conversation{'s' if len(refused) != 1 else ''} "
+                     f"({refused[0]})")
+    if short:
+        parts.append(f"{short} conversation{'s' if short != 1 else ''} still here "
+                     f"{'have' if short != 1 else 'has'} fewer messages than in the snapshot; Rescue doesn't "
+                     f"overwrite a conversation Hermes still has")
+    text = f"{name}: " + "; ".join(parts) + ". " + (keep if refused or short else
+                                                   "Conversations that are still here are left as they are "
+                                                   "(the full copy from before is kept in the snapshot).")
+    return ("done" if n_s else "problem"), text
 
 
 def _restore_file(stored: Path, orig: Path, aside: Path, home: Path) -> bool:
@@ -404,7 +453,9 @@ def _restore_dir(stored: Optional[Path], orig: Path, aside: Path, home: Path, po
             continue
         src = stored / rel
         if is_hermes_state_db(dst, policy.roots) and _is_sqlite(dst) and _is_sqlite(src):
-            notes.append(_merge_message(f"{orig.name}/{rel}", merge_rows(src, dst)))
+            kind, text = _merge_outcome(f"{orig.name}/{rel}", src, dst)
+            if kind != "unchanged":
+                notes.append(text)
             continue
         if _restore_file(src, dst, aside, home):
             back += 1
@@ -449,16 +500,8 @@ def restore(records: list[dict], home: Path, folder: Path, policy: Optional[Poli
                 problems.append(f"{orig.name}: the saved copy is missing")
                 continue
             if rec.get("kind") == "sqlite" and is_hermes_state_db(orig, policy.roots) and _is_sqlite(orig):
-                try:
-                    added = merge_rows(stored, orig)
-                except (_ShapeChanged, sqlite3.DatabaseError) as exc:
-                    problems.append(f"{orig.name}: couldn't merge ({exc}). The full copy from before is kept at "
-                                    f"{stored}; to roll back everything, stop Hermes and copy it over {orig.name}.")
-                    continue
-                if not (added.get("sessions") or added.get("messages") or added.get("not_back")):
-                    unchanged.append(orig.name)
-                else:
-                    done.append(_merge_message(orig.name, added))
+                kind, text = _merge_outcome(orig.name, stored, orig)
+                {"done": done, "problem": problems, "unchanged": unchanged}[kind].append(text)
                 continue
             if rec.get("kind") == "dir":
                 notes = []

@@ -311,6 +311,19 @@ def test_copying_into_a_profile_folder_targets_the_file_not_the_profile():
     assert v.action == guard.APPROVE and v.paths == [HOME / "profiles" / "work" / "config.yaml"]
 
 
+def test_find_regex_is_never_run_so_a_nested_quantifier_cannot_freeze_hermes():
+    # Maintainer review of cba030b: compiling the model's pattern with Python re let one tool call
+    # backtrack for minutes while holding the interpreter lock. Any -regex on a protected home is a hit.
+    import time
+    for test in ("-regex", "-iregex"):
+        cmd = f"find ~/.hermes -type f {test} '(.*.*)*\\.never-matches' -delete"
+        t = time.time()
+        assert shell(cmd).action == guard.BLOCK, cmd
+        assert time.time() - t < 1, cmd
+    assert shell("find ~/.hermes -regex '(' -delete").action == guard.BLOCK                # not a valid pattern
+    assert shell("find ./build -regex '(.*.*.*)*x' -delete").action == guard.ALLOW         # not Hermes's folder
+
+
 def test_a_huge_one_liner_is_fast():
     import time
     big = "echo '" + "A" * 2_000_000 + "' | base64 -d > logo.png"

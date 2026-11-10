@@ -1032,14 +1032,11 @@ def _in_place(verb: str, words: list[str]) -> bool:
 
 def _find_pattern_hits(test: str, pattern: str, folder: Path, names: tuple[str, ...]) -> bool:
     """Could ``find … TEST PATTERN`` match files that *folder* typically holds?"""
-    if ".hermes" in pattern:
+    if ".hermes" in pattern or test in ("-regex", "-iregex"):
+        # A -regex is never run here: the pattern comes from the model, and a nested quantifier
+        # would hold the interpreter lock (freezing every user) for as long as it backtracks. GNU
+        # find's regex dialect isn't Python's anyway, so any -regex on a protected home counts.
         return True
-    if test in ("-regex", "-iregex"):
-        try:
-            rx = re.compile(pattern, re.I if test == "-iregex" else 0)
-        except re.error:
-            return True
-        return any(rx.fullmatch(str(folder / n)) or rx.fullmatch(str(folder.parent / n)) for n in names)
     base = os.path.basename(pattern.rstrip("/")) or pattern
     if test in ("-path", "-ipath", "-wholename", "-iwholename"):
         return any(fnmatch.fnmatch(str(folder / n), pattern) for n in names) or folder.name in pattern

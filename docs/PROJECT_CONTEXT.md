@@ -53,10 +53,10 @@ Keep this file concise and evidence-based. Update current state in place, append
 - **Implemented but unverified:** nothing known; Desktop half verified on the owner's Windows laptop (chip, pane, toast, undo, backend)
 - **Pending features:** screenshots; optional Telegram demo recording
 - **P0 priorities:** demo video (under 90 s) and X post tagging @NousResearch; then the official form with the PR and X links before 5 PM EST Nov 11 (11 PM WAT)
-- **P1 priorities:** answer review comments on #150015 (a new pin means a new SHA and re-review)
+- **P1 priorities:** maintainer review of #150015 (teknium1, 2026-11-10, changes requested at cba030b0) addressed: `find -regex` never run, `state.db` undo through `SessionDB.export_session`/`import_sessions`; re-pinned, owner comments on the PR so they review the delta
 - **P2 priorities:** issue to Nous about the skipped hooks on exhausted turns
 - **P3 priorities:** Scout (plugin recommender) as a follow-up
-- **Current milestone:** catalog PR opened; demo + X post + form remain
+- **Current milestone:** review fixes pushed and re-pinned; waiting for the maintainer's delta review; X post + form remain
 - **Known blockers:** Desktop screenshots require the owner's machine; attaching the fork for a PR branch was refused by this session's permission check (owner can open the PR from the browser)
 
 ## Verification
@@ -87,6 +87,12 @@ Keep this file concise and evidence-based. Update current state in place, append
 | 2026-11-06 | Owner's Windows laptop, Hermes Desktop (local install), Rescue installed from GitHub with `hermes plugins install … --enable`, both halves on | Windows, real model | VERIFIED | `rm -rf "$LOCALAPPDATA/hermes/memories"` blocked with toast, pane "1 stopped", reply footer; `echo … >> config.yaml` went to Desktop's approval box, pane "asked you first" + snapshot #1 with Undo. Found: Undo clicked before approving marked the snapshot used ("already as saved") → fixed; Desktop's approval box shows the command, not Rescue's reason → docs corrected; status-bar chip not seen yet |
 | 2026-11-06 | Windows path rules (Git Bash `/c/…`, `C:\` paths, `%LOCALAPPDATA%`, `$env:`, PowerShell/cmd deletes) | Linux, `use_windows_paths(True)` + PureWindowsPath | SIMULATED | 22 tests pass; first real Windows run is the owner's (native Windows home = `%LOCALAPPDATA%\hermes`) |
 | 2026-11-06 | `demo/run_demo.sh` + live `state.db` check rerun after second-review fixes | Hermes main, Py 3.14 | VERIFIED | same results: blocks under `--yolo`, real cause note, undo of memories and of deleted messages (10 back, gateway kept working), project build cleanup ran |
+| 2026-11-10 | Maintainer's `find -regex` case on the reviewed commit cba030b (`find … -regex '(.*.*)*\.never-matches' -delete`) | Py 3.14, subprocess with 15 s limit | VERIFIED | reproduced: still running at 15 s; after the fix the same call blocks in 0.001 s (`test_find_regex_is_never_run_…`) |
+| 2026-11-10 | `fnmatch` on hostile `-name`/glob patterns | Py 3.11, 3.13, 3.14 | VERIFIED | ≤ 2 ms each (Python's translate avoids the backtracking) |
+| 2026-11-10 | `pytest` (221 tests) after the review fixes | Py 3.14.9 and 3.13.18 with Hermes; Py 3.11.18 without Hermes | VERIFIED | 221 passed; 3.11: 218 passed, 3 skipped (real-`state.db` tests need `hermes_state`) |
+| 2026-11-10 | Live `state.db` undo through the gateway (scratch `e2e3/live_db2.sh`: guard off → raw `DELETE FROM messages` + 3 older conversations deleted → `/rescue undo`) | Hermes main @ 355a417, Py 3.14 | VERIFIED | 3 conversations / 6 messages back via `import_sessions`; 2 shortened conversations reported, not overwritten; `last_activity_at` NULL on restored rows; `integrity_check` ok; both FTS integrity-checks ok; restored text searchable; gateway answered the next turn |
+| 2026-11-10 | `hermes plugins validate hermes_rescue --install-deps` after the fixes | Hermes main @ 355a417 | VERIFIED | passed; security scan safe; `hermes_state` is on the validator's public list |
+| 2026-11-10 | `SessionDB(read_only=…)`, `export_session(include_inactive=…)`, `import_sessions`, `message_count`, `search_sessions` at the floor version | Hermes v0.22.7 source (b200f5b) | VERIFIED | same signatures as main |
 
 ### Integration and Evidence Status
 
@@ -156,6 +162,11 @@ Keep this file concise and evidence-based. Update current state in place, append
 - **Decision:** copies into a folder target the file inside it; databases added since are left in place; Hermes state DBs inside folders are merged; merge skips messages without their conversation
 - **Reason:** second review showed a profile's live state.db moved away or rolled back by folder undo
 - **Status:** IMPLEMENTED, VERIFIED (tests)
+
+### 2026-11-10 — Maintainer review: never run model regexes; state.db undo through Hermes's own import
+- **Decision:** any `-regex`/`-iregex` in a `find … -delete` on a protected home is a hit (the pattern is never compiled); `state.db` undo opens the snapshot copy read-only with `SessionDB`, exports the conversations missing from the live store and imports them with `import_sessions` (batches within Hermes's limits, one-by-one retry on refusal). Conversations still present are never written; ones with fewer messages than the copy are reported with the full copy's path. Replaces the 2026-11-06 raw-SQL merge (ATTACH + INSERT OR IGNORE).
+- **Reason:** teknium1's review of cba030b0 on #150015: a nested-quantifier pattern froze the process under the GIL; raw row copies brought back live runtime fields (gateway routing, handoff, last activity) that core's import resets
+- **Status:** IMPLEMENTED, VERIFIED (tests, live gateway run, validator)
 
 ## Next Action
 
